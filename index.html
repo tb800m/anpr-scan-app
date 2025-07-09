@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Guided ANPR Scan</title>
+  <style>
+    body {
+      margin: 0;
+      font-family: 'Segoe UI', sans-serif;
+      background-color: #111;
+      color: #fff;
+      text-align: center;
+    }
+    #app {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 1rem;
+    }
+    video {
+      width: 100%;
+      max-width: 600px;
+      border-radius: 1rem;
+    }
+    button, select, input[type="text"] {
+      font-size: 1.2rem;
+      margin-top: 1rem;
+      padding: 0.7rem 1.2rem;
+      border-radius: 0.5rem;
+      border: none;
+      width: 90%;
+      max-width: 400px;
+    }
+    #status {
+      margin-top: 1rem;
+      font-size: 1rem;
+    }
+    .hidden {
+      display: none;
+    }
+    #summary-list {
+      text-align: left;
+      margin-top: 1rem;
+      max-width: 600px;
+      width: 100%;
+    }
+    #flash {
+      position: fixed;
+      top: 0;
+      left: 0;
+      width: 100vw;
+      height: 100vh;
+      background: white;
+      opacity: 0;
+      z-index: 9999;
+      pointer-events: none;
+      transition: opacity 0.2s;
+    }
+  </style>
+</head>
+<body>
+  <div id="flash"></div>
+  <div id="app">
+    <h2>🚗 Manual Plate Scan</h2>
+
+    <div id="setup">
+      <input type="text" id="username" placeholder="Enter your name" /><br>
+      <select id="location">
+        <option value="">Choose location...</option>
+        <option value="AJR Bodyshop">AJR Bodyshop</option>
+        <option value="Penton Andover">Penton Andover</option>
+        <option value="Penton Christchurch">Penton Christchurch</option>
+        <option value="Penton Poole">Penton Poole</option>
+        <option value="Penton Salisbury">Penton Salisbury</option>
+      </select><br>
+      <button onclick="startSession()">Start Scanning</button>
+    </div>
+
+    <div id="scanner" class="hidden">
+      <video id="video" autoplay playsinline></video><br>
+      <button onclick="captureImage()">Capture Plate</button>
+      <button onclick="completeSession()">Complete</button>
+    </div>
+
+    <div id="confirm" class="hidden">
+      <p>Detected plate: <strong id="detected-plate"></strong></p>
+      <button onclick="confirmPlate(true)">Yes, keep</button>
+      <button onclick="confirmPlate(false)">No, skip</button>
+    </div>
+
+    <div id="summary" class="hidden">
+      <h3>📋 Summary</h3>
+      <div id="summary-list"></div>
+      <button onclick="sendToZapier()">Send to Zapier</button>
+    </div>
+
+    <canvas id="canvas" class="hidden"></canvas>
+    <p id="status"></p>
+  </div>
+
+  <script>
+    let stream;
+    const video = document.getElementById('video');
+    const canvas = document.getElementById('canvas');
+    const statusEl = document.getElementById('status');
+    const detectedPlateEl = document.getElementById('detected-plate');
+    const flash = document.getElementById('flash');
+
+    let scanList = [];
+    let currentPlate = null;
+
+    async function startSession() {
+      const username = document.getElementById('username').value.trim();
+      const location = document.getElementById('location').value;
+      if (!username || !location) {
+        alert("Please enter your name and select a location");
+        return;
+      }
+
+      document.getElementById('setup').classList.add('hidden');
+      document.getElementById('scanner').classList.remove('hidden');
+      await startCamera();
+    }
+
+    async function startCamera() {
+      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { exact: "environment" } }, audio: false });
+      video.srcObject = stream;
+    }
+
+    function stopCamera() {
+      if (stream) {
+        stream.getTracks().forEach(track => track.stop());
+        stream = null;
+      }
+    }
+
+    function triggerFlash() {
+      flash.style.opacity = '1';
+      setTimeout(() => flash.style.opacity = '0', 100);
+    }
+
+    async function captureImage() {
+      triggerFlash();
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+
+      const quality = 0.6;
+      canvas.toBlob(async (blob) => {
+        const formData = new FormData();
+        formData.append("upload", blob, "plate.jpg");
+        formData.append("regions", "gb");
+
+        try {
+          const res = await fetch("https://api.platerecognizer.com/v1/plate-reader/", {
+            method: "POST",
+            headers: { Authorization: "Token 89562ace92a04371a6bd4026a7a3d76d772945fd" },
+            body: formData
+          });
+          const data = await res.json();
+          currentPlate = data.results?.[0]?.plate?.toUpperCase() || null;
+          if (currentPlate) {
+            detectedPlateEl.innerText = currentPlate;
+            document.getElementById('scanner').classList.add('hidden');
+            document.getElementById('confirm').classList.remove('hidden');
+          } else {
+            statusEl.innerText = "No plate found. Try again.";
+          }
+        } catch (err) {
+          statusEl.innerText = "Error during recognition";
+        }
+      }, "image/jpeg", quality);
+    }
+
+    function confirmPlate(keep) {
+      document.getElementById('confirm').classList.add('hidden');
+      document.getElementById('scanner').classList.remove('hidden');
+      if (keep && currentPlate) {
+        scanList.push({
+          plate: currentPlate,
+          timestamp: new Date().toISOString(),
+        });
+      }
+      currentPlate = null;
+    }
+
+    function completeSession() {
+      stopCamera();
+      document.getElementById('scanner').classList.add('hidden');
+      document.getElementById('summary').classList.remove('hidden');
+      renderSummary();
+    }
+
+    function renderSummary() {
+      const list = document.getElementById('summary-list');
+      list.innerHTML = '';
+      scanList.forEach(item => {
+        const div = document.createElement('div');
+        div.textContent = `${item.plate} - ${item.timestamp}`;
+        list.appendChild(div);
+      });
+    }
+
+    async function sendToZapier() {
+      const username = document.getElementById('username').value.trim();
+      const location = document.getElementById('location').value;
+      const payload = {
+        username,
+        location,
+        scans: scanList
+      };
+
+      try {
+        console.log("Sending payload:", payload);
+        const response = await fetch("/.netlify/functions/send-to-zapier", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify(payload)
+        });
+
+        if (!response.ok) {
+          throw new Error(`HTTP error! Status: ${response.status}`);
+        }
+
+        statusEl.innerText = `✅ Sent ${scanList.length} plates.`;
+
+        scanList = [];
+        document.getElementById('summary').classList.add('hidden');
+        document.getElementById('setup').classList.remove('hidden');
+        document.getElementById('username').value = '';
+        document.getElementById('location').value = '';
+      } catch (error) {
+        statusEl.innerText = `❌ Failed to send data. ${error.message}`;
+        console.error("Error sending to Netlify function:", error);
+      }
+    }
+  </script>
+</body>
+</html>
